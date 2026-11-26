@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod limits;
 mod metrics;
 
 use config::{Col, Config, FontChoice, Layout, ThemePref};
@@ -46,8 +47,28 @@ const POP_ROW_H: i32 = 20;
 const POP_HEAD_H: i32 = 24;
 const POP_W: i32 = POP_PAD * 2 + POP_COL_W * 2 + POP_GAP;
 const POP_H: i32 = POP_PAD * 2 + POP_HEAD_H + POP_ROW_H * 5;
+const POP_LIM_GAP: i32 = 8;
+
+/// Altura do popup: listas de processos + (se houver) a secao de limites de uso.
+fn pop_height(lim_rows: i32) -> i32 {
+    if lim_rows > 0 {
+        POP_H + POP_LIM_GAP + POP_HEAD_H + POP_ROW_H * lim_rows
+    } else {
+        POP_H
+    }
+}
+
+fn lim_rows(cfg: &Config) -> i32 {
+    cfg.enabled(Col::Claude) as i32 + cfg.enabled(Col::Codex) as i32
+}
 
 // Inter embutida no executavel (licenca OFL em assets/Inter-LICENSE.txt)
+/// Mascara alfa 128x128 (8 bits) dos icones do Claude Code e do Codex (lobehub/icons, MIT).
+static ICON_CLAUDE: &[u8] = include_bytes!("../assets/claudecode.a8");
+static ICON_CODEX: &[u8] = include_bytes!("../assets/codex.a8");
+const ICON_SRC: usize = 128;
+const CLAUDE_ORANGE: COLORREF = rgb(0xD9, 0x77, 0x57);
+
 static INTER_REGULAR: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
 static INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/Inter-SemiBold.ttf");
 
@@ -133,6 +154,8 @@ struct ColData {
     flat: String,  // layouts compacto/linha unica (sem linha de detalhe)
     level: Option<Level>,
     sub: String, // linha de detalhe do layout padrao
+    icon: Option<Col>, // coluna com icone a esquerda (Claude Code / Codex)
+    lines: Vec<(&'static str, String, Option<Level>)>, // limites: ("5h", "9%", nivel) e ("7d", ...)
 }
 
 struct Fonts {
@@ -277,13 +300,29 @@ unsafe fn sample(st: &mut State) {
                 None,
                 format!("\u{2191} {}", fmt_rate(up)),
             ),
+            Col::Claude | Col::Codex => ("", String::new(), None, String::new()),
         };
         let flat = if col == Col::Net {
             format!("\u{2193}{} \u{2191}{}", fmt_rate(down), fmt_rate(up))
         } else {
             value.clone()
         };
-        cols.push(ColData { label, value, flat, level: lvl, sub });
+        let icon = has_icon(col).then_some(col);
+        let lines = match col {
+            Col::Claude | Col::Codex => {
+                let svc = if col == Col::Claude { limits::claude() } else { limits::codex() };
+                let row = |tag: &'static str, w: Option<limits::Window>| match w {
+                    Some(w) if svc.usable() => {
+                        let p = w.pct.round() as u32;
+                        (tag, format!("{p}%"), lv(p))
+                    }
+                    _ => (tag, "--".to_string(), None),
+                };
+                vec![row("5h", svc.h5), row("7d", svc.d7)]
+            }
+            _ => vec![],
+        };
+        cols.push(ColData { label, value, flat, level: lvl, sub, icon, lines });
     }
     st.cols = cols;
 }
@@ -342,6 +381,7 @@ fn template(c: Col) -> (&'static str, &'static str, &'static str, &'static str) 
         Col::Vram => ("VRAM", "100%", "99.9/99 GB", "100%"),
         Col::Temp => ("TEMP(GPU)", "100\u{b0}C", "", "100\u{b0}C"),
         Col::Net => ("REDE", "\u{2193} 999.9 MB/s", "\u{2191} 999.9 MB/s", "\u{2193}999.9 MB/s \u{2191}999.9 KB/s"),
+        Col::Claude | Col::Codex => ("5h", "100%", "7d 100%", "100%"),
     }
 }
 
@@ -373,6 +413,45 @@ fn inline_gap(d: i32) -> i32 {
     5 * d / 96
 }
 
+fn has_icon(c: Col) -> bool {
+    matches!(c, Col::Claude | Col::Codex)
+}
+
+/// Lado do icone em px reais.
+fn icon_px(layout: Layout, d: i32) -> i32 {
+    (match layout {
+        Layout::Standard => 26,
+        Layout::Compact => 22,
+        Layout::Inline => 17,
+    }) * d
+        / 96
+}
+
+/// Largura extra de uma coluna com icone: margem esquerda + icone.
+fn icon_extra(layout: Layout, d: i32) -> i32 {
+    pad(d, layout) + icon_px(layout, d)
+}
+
+/// Reduz a mascara 128x128 para `size` x `size` (media por area).
+fn scale_alpha(src: &[u8], size: i32) -> Vec<u8> {
+    let n = size.max(1) as usize;
+    let mut out = vec![0u8; n * n];
+    for y in 0..n {
+        let (y0, y1) = (y * ICON_SRC / n, ((y + 1) * ICON_SRC / n).max(y * ICON_SRC / n + 1));
+        for x in 0..n {
+            let (x0, x1) = (x * ICON_SRC / n, ((x + 1) * ICON_SRC / n).max(x * ICON_SRC / n + 1));
+            let mut sum = 0u32;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    sum += src[sy * ICON_SRC + sx] as u32;
+                }
+            }
+            out[y * n + x] = (sum / ((y1 - y0) * (x1 - x0)) as u32) as u8;
+        }
+    }
+    out
+}
+
 /// Recria as fontes (se fonte/layout/DPI mudaram) e mede a largura de cada coluna.
 unsafe fn relayout(st: &mut State, d: i32) {
     let key = (st.cfg.font, st.cfg.layout, d);
@@ -391,12 +470,16 @@ unsafe fn relayout(st: &mut State, d: i32) {
         .map(|&c| {
             let (label, value, sub, flat) = template(c);
             let lw = text_w(mem, f.label, label);
+            let gap = 2 * inline_gap(d);
+            let seg = text_w(mem, f.label, "7d").max(text_w(mem, f.label, "5h")) + gap + text_w(mem, f.value, "100%");
             let inner = match st.cfg.layout {
+                _ if has_icon(c) && st.cfg.layout == Layout::Inline => 2 * seg + 3 * inline_gap(d),
+                _ if has_icon(c) => seg,
                 Layout::Standard => lw.max(text_w(mem, f.value, value)).max(text_w(mem, f.label, sub)),
                 Layout::Compact => lw.max(text_w(mem, f.value, flat)),
                 Layout::Inline => lw + inline_gap(d) + text_w(mem, f.value, flat),
             };
-            inner + 2 * pad(d, st.cfg.layout)
+            inner + 2 * pad(d, st.cfg.layout) + if has_icon(c) { icon_extra(st.cfg.layout, d) } else { 0 }
         })
         .collect();
     let _ = DeleteDC(mem);
@@ -420,12 +503,17 @@ unsafe fn apply(hwnd: HWND) {
     let d = dpi(hwnd);
     with_state(|st| {
         apply_theme(st, true);
+        configure_limits(&st.cfg);
         relayout(st, d);
         sample(st);
         SetTimer(Some(hwnd), TIMER_MAIN, st.cfg.interval_ms, None);
     });
     place(hwnd);
     render_overlay(hwnd);
+}
+
+fn configure_limits(cfg: &Config) {
+    limits::configure(cfg.enabled(Col::Claude), cfg.enabled(Col::Codex), cfg.claude_secs, cfg.codex_secs);
 }
 
 unsafe fn dpi(hwnd: HWND) -> i32 {
@@ -875,7 +963,7 @@ unsafe fn hover_tick(hwnd: HWND) {
             st.hover.base = Some(now);
 
             let d = dpi(hwnd);
-            let (w, h) = (POP_W * d / 96, POP_H * d / 96);
+            let (w, h) = (POP_W * d / 96, pop_height(lim_rows(&st.cfg)) * d / 96);
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut mi);
             let x = r.left.min(mi.rcMonitor.right - w).max(mi.rcMonitor.left);
@@ -936,6 +1024,7 @@ unsafe fn render_one(hwnd: HWND) {
 
     // 1) texto branco sobre preto + lista de (retangulo, cor final)
     let mut elems: Vec<(RECT, COLORREF)> = Vec::new();
+    let mut icons: Vec<(i32, i32, i32, Col, COLORREF)> = Vec::new(); // x, y, lado, qual, cor
     STATE.with(|s| {
         let Ok(b) = s.try_borrow() else { return };
         let Some(st) = b.as_ref() else { return };
@@ -946,9 +1035,43 @@ unsafe fn render_one(hwnd: HWND) {
         let (lh, lasc) = text_metrics(mem, st.fonts.label);
         let (vh, vasc) = text_metrics(mem, st.fonts.value);
         let centered = DT_CENTER | DT_SINGLELINE | DT_NOPREFIX;
-        let mut x = 0;
+        let mut cursor = 0;
         for (i, col) in st.cols.iter().enumerate() {
-            let cw = st.col_w.get(i).copied().unwrap_or(0);
+            let mut cw = st.col_w.get(i).copied().unwrap_or(0);
+            let cell_x = cursor;
+            let mut x = cursor;
+            if let Some(ic) = col.icon {
+                // icone a esquerda; o texto ocupa o restante da celula
+                let side = icon_px(st.cfg.layout, d);
+                let extra = icon_extra(st.cfg.layout, d);
+                let tint = if ic == Col::Claude { CLAUDE_ORANGE } else { th.text };
+                icons.push((cell_x + pad(d, st.cfg.layout), (h - side) / 2, side, ic, tint));
+                x += extra;
+                cw -= extra;
+            }
+            if !col.lines.is_empty() {
+                // limites de uso: duas linhas (5h / 7d), cada uma com a cor do proprio nivel
+                let gap = 2 * inline_gap(d);
+                let tw = text_w(mem, st.fonts.label, "7d").max(text_w(mem, st.fonts.label, "5h"));
+                let segw = tw + gap + text_w(mem, st.fonts.value, "100%");
+                let inline = st.cfg.layout == Layout::Inline;
+                let top0 = (h - vh * if inline { 1 } else { col.lines.len() as i32 }) / 2;
+                for (k, (tag, pct, lvl)) in col.lines.iter().enumerate() {
+                    let k = k as i32;
+                    let (sx, top_v) = if inline {
+                        (x + pad(d, Layout::Inline) + k * (segw + 3 * inline_gap(d)), top0)
+                    } else {
+                        (x + (cw - segw) / 2, top0 + k * vh)
+                    };
+                    let top_l = top_v + vasc - lasc;
+                    let mut rt = RECT { left: sx, top: top_l, right: sx + tw + 2, bottom: top_l + lh };
+                    let mut rp = RECT { left: sx + tw + gap, top: top_v, right: sx + segw, bottom: top_v + vh };
+                    draw_text(mem, st.fonts.label, white, tag, &mut rt, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+                    elems.push((rt, th.label));
+                    draw_text(mem, st.fonts.value, white, pct, &mut rp, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+                    elems.push((rp, level_color(th, *lvl)));
+                }
+            } else {
             match st.cfg.layout {
                 Layout::Standard => {
                     // rotulo / valor / detalhe (mesma posicao em todas as colunas)
@@ -994,7 +1117,8 @@ unsafe fn render_one(hwnd: HWND) {
                     elems.push((rv, level_color(th, col.level)));
                 }
             }
-            x += cw;
+            }
+            cursor += st.col_w.get(i).copied().unwrap_or(0);
         }
     });
 
@@ -1011,6 +1135,20 @@ unsafe fn render_one(hwnd: HWND) {
                 let a = cov[i] as u32;
                 if a > 0 {
                     px[i] = (a << 24) | ((cr * a / 255) << 16) | ((cg * a / 255) << 8) | (cb * a / 255);
+                }
+            }
+        }
+    }
+
+    for &(ix, iy, side, which, c) in &icons {
+        let a8 = scale_alpha(if which == Col::Claude { ICON_CLAUDE } else { ICON_CODEX }, side);
+        let (cr, cg, cb) = (c.0 & 0xFF, (c.0 >> 8) & 0xFF, (c.0 >> 16) & 0xFF);
+        for yy in 0..side {
+            for xx in 0..side {
+                let (px_x, px_y) = (ix + xx, iy + yy);
+                let a = a8[(yy * side + xx) as usize] as u32;
+                if a > 0 && px_x >= 0 && px_x < w && px_y >= 0 && px_y < h {
+                    px[(px_y * w + px_x) as usize] = (a << 24) | ((cr * a / 255) << 16) | ((cg * a / 255) << 8) | (cb * a / 255);
                 }
             }
         }
@@ -1079,6 +1217,31 @@ unsafe fn paint_popup(hwnd: HWND) {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
                 draw_text(mem, st.fonts.pop_row, th.pop_dim, val, &mut rv, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+        }
+
+        // limites de uso do Claude Code / Codex
+        if lim_rows(&st.cfg) > 0 {
+            let top = pad + headh + rowh * 5 + sc(POP_LIM_GAP);
+            let mut rh = RECT { left: pad, top, right: pad + colw, bottom: top + headh };
+            draw_text(mem, st.fonts.pop_head, th.pop_dim, "Limites de uso", &mut rh, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            let line = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+            let mut y = top + headh;
+            for (col, name, svc) in [(Col::Claude, "Claude Code", limits::claude()), (Col::Codex, "Codex", limits::codex())] {
+                if !st.cfg.enabled(col) {
+                    continue;
+                }
+                let part = |tag: &str, w: Option<limits::Window>| match w {
+                    Some(w) if svc.usable() => format!("{tag} {:.0}%  \u{b7}  {}", w.pct, limits::fmt_reset(w.resets_at)),
+                    _ => format!("{tag} --"),
+                };
+                let mut rn = RECT { left: pad, top: y, right: pad + sc(92), bottom: y + rowh };
+                let mut r5 = RECT { left: pad + sc(96), top: y, right: pad + sc(96 + 160), bottom: y + rowh };
+                let mut r7 = RECT { left: pad + sc(96 + 170), top: y, right: pad + sc(96 + 170 + 160), bottom: y + rowh };
+                draw_text(mem, st.fonts.pop_row, th.pop_text, name, &mut rn, line);
+                draw_text(mem, st.fonts.pop_row, th.pop_dim, &part("5h", svc.h5), &mut r5, line);
+                draw_text(mem, st.fonts.pop_row, th.pop_dim, &part("7d", svc.d7), &mut r7, line);
+                y += rowh;
             }
         }
     });
@@ -1182,6 +1345,11 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 }
 
 fn main() {
+    // chamado pelo Claude Code como "status line": guarda os limites de uso e sai (sem abrir janela)
+    if std::env::args().nth(1).as_deref() == Some("--statusline") {
+        limits::statusline_main();
+        return;
+    }
     unsafe {
         // instancia unica
         let _mutex = CreateMutexW(None, false, w!("Local\\TaskbarMonitorSingleton")).ok();
@@ -1307,9 +1475,11 @@ fn main() {
 
         with_state(|st| {
             apply_theme(st, true);
+            configure_limits(&st.cfg);
             relayout(st, d);
             sample(st); // primeira leitura (base para os deltas)
         });
+        limits::start();
         Sleep(100);
         with_state(|st| sample(st));
         place(hwnd);

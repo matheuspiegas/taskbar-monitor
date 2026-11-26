@@ -11,10 +11,12 @@ pub enum Col {
     Vram,
     Temp,
     Net,
+    Claude,
+    Codex,
 }
 
 impl Col {
-    pub const ALL: [Col; 6] = [Col::Cpu, Col::Ram, Col::Gpu, Col::Vram, Col::Temp, Col::Net];
+    pub const ALL: [Col; 8] = [Col::Cpu, Col::Ram, Col::Gpu, Col::Vram, Col::Temp, Col::Net, Col::Claude, Col::Codex];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -24,6 +26,8 @@ impl Col {
             Col::Vram => "vram",
             Col::Temp => "temp",
             Col::Net => "net",
+            Col::Claude => "claude",
+            Col::Codex => "codex",
         }
     }
 
@@ -35,6 +39,8 @@ impl Col {
             Col::Vram => "VRAM",
             Col::Temp => "Temperatura (GPU)",
             Col::Net => "Rede",
+            Col::Claude => "Limites do Claude Code",
+            Col::Codex => "Limites do Codex",
         }
     }
 }
@@ -137,6 +143,8 @@ pub struct Config {
     pub font: FontChoice,
     pub layout: Layout,
     pub all_monitors: bool,
+    pub claude_secs: u32,
+    pub codex_secs: u32,
 }
 
 impl Default for Config {
@@ -152,6 +160,8 @@ impl Default for Config {
             font: FontChoice::Inter,
             layout: Layout::Standard,
             all_monitors: false,
+            claude_secs: 60,
+            codex_secs: 5,
         }
     }
 }
@@ -232,6 +242,8 @@ impl Config {
                 "all_monitors" => {
                     c.all_monitors = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "sim" | "on")
                 }
+                "claude_poll_s" => c.claude_secs = num().unwrap_or(c.claude_secs).clamp(30, 900),
+                "codex_poll_s" => c.codex_secs = num().unwrap_or(c.codex_secs).clamp(5, 900),
                 "layout" => {
                     let v = v.to_ascii_lowercase();
                     if let Some(l) = Layout::ALL.iter().find(|l| l.key() == v) {
@@ -264,7 +276,7 @@ impl Config {
         let txt = format!(
             "# Taskbar Monitor - configuracao (o app recarrega ao salvar este arquivo)\r\n\
              \r\n\
-             # Colunas exibidas: cpu, ram, gpu, vram, temp, net\r\n\
+             # Colunas exibidas: cpu, ram, gpu, vram, temp, net, claude, codex\r\n\
              columns={}\r\n\
              \r\n\
              # Intervalo de atualizacao em milissegundos (250 a 10000)\r\n\
@@ -288,7 +300,11 @@ impl Config {
              layout={}\r\n\
              \r\n\
              # Exibir tambem na barra dos outros monitores: true ou false\r\n\
-             all_monitors={}\r\n",
+             all_monitors={}\r\n\
+             \r\n\
+             # Limites de uso: intervalo (s) da consulta ao servidor do Claude Code (min 30) e do Codex (min 5)\r\n\
+             claude_poll_s={}\r\n\
+             codex_poll_s={}\r\n",
             cols.join(","),
             self.interval_ms,
             self.warn,
@@ -298,7 +314,9 @@ impl Config {
             theme,
             self.font.key(),
             self.layout.key(),
-            self.all_monitors
+            self.all_monitors,
+            self.claude_secs,
+            self.codex_secs
         );
         let _ = fs::write(p, txt);
     }
